@@ -480,8 +480,10 @@ def migrate_debt_to_tc(db: Session, req: MigrateDebtRequest) -> dict:
     if not cc_account:
         raise ValueError("Tarjeta de crédito no encontrada o inactiva.")
 
-    pending_installments = max(debt.total_installments - debt.paid_installments, 0)
-    remaining_amount = round(pending_installments * float(debt.installment_amount), 2)
+    from app.services.debt_service import debt_pending_installments, debt_remaining
+
+    pending_installments = debt_pending_installments(debt)
+    remaining_amount = debt_remaining(debt)
 
     if pending_installments == 0:
         raise ValueError("La deuda no tiene cuotas pendientes.")

@@ -164,6 +164,22 @@ _STARTUP_MIGRATIONS = [
     """,
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_card_statement_overrides_acc ON card_statement_overrides (credit_card_account_id, close_date)",
     "UPDATE debts SET payment_frequency = 'none', due_date = NULL WHERE payment_frequency IS NULL OR payment_frequency = ''",
+    # Tipos de deuda: cuotas iguales, abonos (sin fecha fija) y plan con montos distintos
+    "ALTER TABLE debts ADD COLUMN IF NOT EXISTS debt_type TEXT NOT NULL DEFAULT 'cuotas'",
+    "ALTER TABLE debts ADD COLUMN IF NOT EXISTS total_amount NUMERIC(14,2)",
+    "ALTER TABLE debts ADD COLUMN IF NOT EXISTS paid_amount NUMERIC(14,2) NOT NULL DEFAULT 0",
+    """
+    CREATE TABLE IF NOT EXISTS debt_installments (
+        id         BIGSERIAL PRIMARY KEY,
+        debt_id    BIGINT NOT NULL REFERENCES debts(id),
+        user_id    BIGINT NOT NULL REFERENCES users(id),
+        number     INTEGER NOT NULL,
+        amount     NUMERIC(14,2) NOT NULL,
+        due_date   DATE,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_debt_installments_debt ON debt_installments (debt_id, number)",
     "ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS min_cash_buffer NUMERIC(14,2) NOT NULL DEFAULT 500",
     # Planes de cobro de préstamos
     """
@@ -229,13 +245,14 @@ def _run_startup_migrations() -> None:
 
 
 def _run_calendar_seed() -> None:
-    from app.calendar_seed import seed_admin_calendar, seed_salary_igss
+    from app.calendar_seed import convert_undated_debts, seed_admin_calendar, seed_salary_igss
     from app.db.database import SessionLocal
 
     db = SessionLocal()
     try:
         seed_admin_calendar(db)
         seed_salary_igss(db)
+        convert_undated_debts(db)
     except Exception:
         db.rollback()
         logger.exception("No se pudo aplicar la carga inicial del calendario.")

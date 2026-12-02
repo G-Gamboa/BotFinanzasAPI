@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
-    Account, AppSeed, CalendarNote, Category, Debt, ScheduledItem, ScheduledOccurrence, User,
+    Account, AppSeed, CalendarNote, Category, Debt, DebtPayment, ScheduledItem, ScheduledOccurrence, User,
 )
 
 logger = logging.getLogger(__name__)
@@ -170,3 +170,42 @@ def seed_salary_igss(db: Session) -> bool:
     db.commit()
     logger.info("Quincena e IGSS actualizados: %d quincenas.", len(quincenas))
     return True
+
+
+DEBTS_MONTO_KEY = "debts_undated_to_monto_v1"
+
+
+def convert_undated_debts(db: Session) -> int:
+    """Las deudas activas "sin fecha fija" pasan a deudas de abonos, con el mismo saldo.
+
+    Lo que se debe hoy queda igual: total = saldo pendiente + lo ya pagado con registros.
+    Se aplica una sola vez para todos los usuarios.
+    """
+    if db.get(AppSeed, DEBTS_MONTO_KEY) is not None:
+        return 0
+    debts = db.scalars(select(Debt).where(
+        Debt.payment_frequency == "none", Debt.status == "active",
+    )).all()
+    converted = 0
+    for debt in debts:
+        if (debt.debt_type or "cuotas") != "cuotas":
+            continue
+        pending = max(debt.total_installments - debt.paid_installments, 0)
+        remaining = round(pending * float(debt.installment_amount), 2)
+        paid = round(sum(
+            float(p.amount) for p in db.scalars(select(DebtPayment).where(
+                DebtPayment.debt_id == debt.id, DebtPayment.is_void == False,
+            )).all()
+        ), 2)
+        debt.debt_type = "monto"
+        debt.total_amount = round(remaining + paid, 2)
+        debt.paid_amount = paid
+        debt.installment_amount = remaining
+        debt.total_installments = 1
+        debt.paid_installments = 0 if remaining > 0.005 else 1
+        debt.status = "active" if remaining > 0.005 else "paid"
+        converted += 1
+    db.add(AppSeed(key=DEBTS_MONTO_KEY, applied_at=datetime.now(timezone.utc)))
+    db.commit()
+    logger.info("Deudas sin fecha fija convertidas a abonos: %d.", converted)
+    return converted

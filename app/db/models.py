@@ -148,6 +148,25 @@ class Debt(Base):
     payment_frequency: Mapped[str] = mapped_column(String, nullable=False, default="monthly")
     # Cuenta líquida con que se suele pagar la cuota (sugerencia al confirmar)
     payment_account_id: Mapped[int | None] = mapped_column(ForeignKey("accounts.id"), nullable=True)
+    # cuotas (iguales) | monto (sin fecha fija, abonos libres) | plan (cada cuota con su monto)
+    debt_type: Mapped[str] = mapped_column(String, nullable=False, default="cuotas", server_default="cuotas")
+    # Abonos y plan: lo que se debía en total y lo que ya se pagó
+    total_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    paid_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=0, server_default="0")
+
+
+class DebtInstallment(Base):
+    """Una cuota de un plan de pagos: cada una con su propio monto y fecha."""
+    __tablename__ = "debt_installments"
+    __table_args__ = (Index("idx_debt_installments_debt", "debt_id", "number", unique=True),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    debt_id: Mapped[int] = mapped_column(ForeignKey("debts.id"), nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    number: Mapped[int] = mapped_column(Integer, nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Budget(Base):

@@ -169,10 +169,15 @@ def build_debts(db: Session, telegram_user_id: int, ctx: FinanceContext | None =
     items = []
     total_pendiente = 0.0
 
+    from app.services.debt_service import debt_pending_installments, debt_remaining, debt_type
+
+    plan_rows = ctx.debt_installments
     for d in debts:
-        pending_installments = max(d.total_installments - d.paid_installments, 0)
-        saldo_pendiente = round(pending_installments * float(d.installment_amount), 2)
+        pending_installments = debt_pending_installments(d)
+        saldo_pendiente = debt_remaining(d) if d.status == "active" else 0.0
         total_pendiente += saldo_pendiente
+        kind = debt_type(d)
+        plan = plan_rows.get(d.id, []) if kind == "plan" else []
 
         items.append({
             "id": int(d.id),
@@ -188,6 +193,15 @@ def build_debts(db: Session, telegram_user_id: int, ctx: FinanceContext | None =
             "payment_frequency": d.payment_frequency or "monthly",
             "payment_account": account_by_id[d.payment_account_id].name
             if d.payment_account_id in account_by_id else None,
+            "debt_type": kind,
+            "total_amount": round(float(d.total_amount), 2) if d.total_amount is not None else None,
+            "paid_amount": round(float(d.paid_amount or 0), 2),
+            "installments": [
+                {"number": r.number, "amount": round(float(r.amount), 2),
+                 "due_date": r.due_date.isoformat() if r.due_date else None,
+                 "paid": r.number <= d.paid_installments}
+                for r in plan
+            ],
         })
 
     return {
@@ -594,10 +608,9 @@ def build_neto(
 
     debts = [d for d in ctx.debts if d.status == "active"]
 
-    pasivos_deudas = round(
-        sum((d.total_installments - d.paid_installments) * float(d.installment_amount) for d in debts),
-        2,
-    )
+    from app.services.debt_service import debt_remaining
+
+    pasivos_deudas = round(sum(debt_remaining(d) for d in debts), 2)
 
     # Credit card outstanding balances also count as pasivos.
     # Solo se cuenta balance_own_gtq (gastos propios); balance_loans_gtq lo cubrirán

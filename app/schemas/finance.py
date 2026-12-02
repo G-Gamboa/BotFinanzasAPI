@@ -30,6 +30,10 @@ class DebtItem(ResponseModel):
     status: str
     payment_frequency: str = "monthly"
     payment_account: str | None = None
+    debt_type: str = "cuotas"
+    total_amount: float | None = None
+    paid_amount: float = 0.0
+    installments: list[dict] = []
 
 
 class DebtsResponse(ResponseModel):

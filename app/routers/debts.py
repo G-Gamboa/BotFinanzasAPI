@@ -16,7 +16,9 @@ from app.schemas.debts import (
     DebtUpdateResponse,
 )
 from app.schemas.installment_plans import MigrateDebtRequest, MigrateDebtResponse
-from app.services.debt_service import create_debt, pay_debt, update_debt
+from app.services.debt_service import (
+    create_debt, debt_pending_installments, debt_remaining, pay_debt, update_debt,
+)
 from app.services.installment_service import migrate_debt_to_tc
 from app.ws.manager import manager
 
@@ -45,6 +47,9 @@ def crear_deuda(
             paid_installments=payload.paid_installments,
             payment_frequency=payload.payment_frequency,
             payment_account_name=payload.payment_account_name,
+            debt_type=payload.debt_type,
+            total_amount=payload.total_amount,
+            installments=payload.installments,
         )
         logger.info("Deuda creada: id=%s usuario=%s", debt.id, current_user.telegram_user_id)
         manager.broadcast_from_sync(current_user.telegram_user_id, {"event": "invalidate", "scope": "financial"})
@@ -72,8 +77,9 @@ def pagar_deuda(
             payment_method=payload.payment_method,
             account_name=payload.account_name,
             note=payload.note,
+            amount=payload.amount,
         )
-        pending = max(debt.total_installments - debt.paid_installments, 0)
+        pending = debt_pending_installments(debt)
         logger.info("Deuda pagada: id=%s cuotas_pagadas=%s usuario=%s", debt.id, debt.paid_installments, current_user.telegram_user_id)
         manager.broadcast_from_sync(current_user.telegram_user_id, {"event": "invalidate", "scope": "financial"})
         return {
@@ -83,6 +89,7 @@ def pagar_deuda(
             "paid_installments": int(debt.paid_installments),
             "pending_installments": int(pending),
             "status": debt.status,
+            "remaining": debt_remaining(debt),
         }
     except ValueError as e:
         db.rollback()
@@ -108,7 +115,10 @@ def editar_deuda(
             total_installments=payload.total_installments,
             payment_frequency=payload.payment_frequency,
             payment_account_name=payload.payment_account_name,
+            total_amount=payload.total_amount,
+            installments=payload.installments,
         )
+        manager.broadcast_from_sync(current_user.telegram_user_id, {"event": "invalidate", "scope": "financial"})
         return {"id": int(debt.id), "ok": True, "message": "Deuda actualizada correctamente."}
     except ValueError as e:
         db.rollback()

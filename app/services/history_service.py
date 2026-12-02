@@ -310,15 +310,11 @@ def void_debt_payment(db: Session, telegram_user_id: int, debt_payment_id: int, 
     dp.void_reason = reason
     dp.voided_at = datetime.now(timezone.utc)
 
-    # Revert the installment counter on the parent debt
+    # Deshace el pago en la deuda (cuota, cuota del plan o abono)
     debt = db.scalar(select(Debt).where(Debt.id == dp.debt_id, Debt.user_id == user.id))
-    if debt and debt.paid_installments > 0:
-        # due_date was advanced when payment was made AND debt wasn't fully paid yet
-        was_active = debt.paid_installments < debt.total_installments
-        debt.paid_installments -= 1
-        debt.status = "paid" if debt.paid_installments >= debt.total_installments else "active"
-        if was_active and debt.due_date is not None:
-            debt.due_date = reverse_due_date(debt.due_date, debt.payment_frequency)
+    if debt:
+        from app.services.debt_service import revert_payment
+        revert_payment(db, debt, dp)
 
     db.commit()
     db.refresh(dp)

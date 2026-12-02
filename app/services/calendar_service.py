@@ -195,7 +195,39 @@ def _debt_card_fields(account) -> dict:
     return {}
 
 
+def _debt_row(debt, account, due, amount: float, today: date, *, key: str, confirmable: bool,
+              note: str, concept: str | None = None) -> dict:
+    from app.services.debt_service import debt_remaining, debt_type
+    kind = debt_type(debt)
+    row = _derived_row(
+        key, "debt", due or today, "pago",
+        concept or (f"Abono a {debt.name}" if kind == "monto" else f"Cuota de {debt.name}"),
+        round(amount, 2), today,
+        action="confirm" if confirmable else None,
+        note=note,
+        debt_id=int(debt.id),
+        debt_type=kind,
+        remaining=debt_remaining(debt),
+        account_name=account.name if account else None,
+        **_debt_card_fields(account),
+    )
+    if due is None:
+        row["date"] = None
+        row["late"] = False
+    return row
+
+
+def _left_note(creditor: str, left: int) -> str:
+    if left == 1:
+        return f"{creditor} · queda 1 después de esta"
+    if left:
+        return f"{creditor} · quedan {left} después de esta"
+    return f"{creditor} · última cuota"
+
+
 def _debt_rows(ctx: FinanceContext, start: date, end: date, today: date) -> list[dict]:
+    from app.services.debt_service import debt_remaining, debt_type
+
     rows: list[dict] = []
     debts_by_id = {d.id: d for d in ctx.debts}
 
@@ -203,25 +235,43 @@ def _debt_rows(ctx: FinanceContext, start: date, end: date, today: date) -> list
         if debt.status != "active":
             continue
         account = ctx.account_by_id.get(debt.payment_account_id) if debt.payment_account_id else None
+        kind = debt_type(debt)
+
+        if kind == "monto":
+            # Abonos libres: si tiene fecha límite, ese día aparece lo que se debe
+            due = debt.due_date
+            if due is not None and start <= due <= end:
+                rows.append(_debt_row(
+                    debt, account, due, debt_remaining(debt), today, key=f"d:{debt.id}:{due.isoformat()}",
+                    confirmable=True, note=f"{debt.creditor} · fecha límite · abona lo que puedas",
+                ))
+            continue
+
+        if kind == "plan":
+            plan = [r for r in ctx.debt_installments.get(debt.id, []) if r.number > debt.paid_installments]
+            for i, inst in enumerate(plan):
+                if inst.due_date is None or not (start <= inst.due_date <= end):
+                    continue
+                rows.append(_debt_row(
+                    debt, account, inst.due_date, float(inst.amount), today,
+                    key=f"d:{debt.id}:{inst.due_date.isoformat()}:{inst.number}",
+                    confirmable=i == 0,
+                    note=f"Cuota {inst.number} de {debt.total_installments} · " + _left_note(debt.creditor, len(plan) - i - 1),
+                ))
+            continue
+
         pending = max(debt.total_installments - debt.paid_installments, 0)
         current = debt.due_date
         if current is None:
-            continue  # sin fecha fija: va en la lista "Sin fecha"
+            continue  # sin fecha: va en la lista "Sin fecha"
         for n in range(pending):
             if current > end:
                 break
             if current >= start:
-                left = pending - n - 1
-                rows.append(_derived_row(
-                    f"d:{debt.id}:{current.isoformat()}", "debt", current, "pago",
-                    f"Cuota de {debt.name}", round(float(debt.installment_amount), 2), today,
-                    action="confirm" if n == 0 else None,
-                    note=(f"{debt.creditor} · queda 1 después de esta" if left == 1
-                          else f"{debt.creditor} · quedan {left} después de esta" if left
-                          else f"{debt.creditor} · última cuota"),
-                    debt_id=int(debt.id),
-                    account_name=account.name if account else None,
-                    **_debt_card_fields(account),
+                rows.append(_debt_row(
+                    debt, account, current, float(debt.installment_amount), today,
+                    key=f"d:{debt.id}:{current.isoformat()}", confirmable=n == 0,
+                    note=_left_note(debt.creditor, pending - n - 1),
                 ))
             if debt.payment_frequency == "none":
                 break
@@ -230,9 +280,10 @@ def _debt_rows(ctx: FinanceContext, start: date, end: date, today: date) -> list
     for dp in ctx.debt_payments:
         if start <= dp.payment_date <= end:
             debt = debts_by_id.get(dp.debt_id)
+            abono = debt is not None and debt_type(debt) == "monto"
             rows.append(_derived_row(
                 f"dp:{dp.id}", "debt", dp.payment_date, "pago",
-                f"Cuota de {debt.name}" if debt else "Pago de deuda",
+                (f"Abono a {debt.name}" if abono else f"Cuota de {debt.name}") if debt else "Pago de deuda",
                 round(float(dp.amount), 2), today, done=True,
                 record_type="debt_payment", record_id=int(dp.id),
             ))
@@ -240,28 +291,43 @@ def _debt_rows(ctx: FinanceContext, start: date, end: date, today: date) -> list
 
 
 def _undated_debt_rows(ctx: FinanceContext, today: date) -> list[dict]:
-    """Deudas activas sin fecha fija: se muestran aparte y no entran a la proyección."""
+    """Deudas activas sin fecha: se muestran aparte y no entran a la proyección."""
+    from app.services.debt_service import debt_remaining, debt_type
+
     rows: list[dict] = []
     for debt in ctx.debts:
-        if debt.status != "active" or debt.due_date is not None:
+        if debt.status != "active":
             continue
         account = ctx.account_by_id.get(debt.payment_account_id) if debt.payment_account_id else None
+        kind = debt_type(debt)
+        if kind == "monto":
+            if debt.due_date is None:
+                rows.append(_debt_row(
+                    debt, account, None, debt_remaining(debt), today, key=f"d:{debt.id}:none",
+                    confirmable=True, note=f"{debt.creditor} · sin fecha fija · abona lo que puedas",
+                ))
+            continue
+        if kind == "plan":
+            plan = [r for r in ctx.debt_installments.get(debt.id, []) if r.number > debt.paid_installments]
+            for i, inst in enumerate(plan):
+                if inst.due_date is not None:
+                    continue
+                rows.append(_debt_row(
+                    debt, account, None, float(inst.amount), today, key=f"d:{debt.id}:none:{inst.number}",
+                    confirmable=i == 0,
+                    note=f"Cuota {inst.number} de {debt.total_installments} · sin fecha",
+                ))
+            continue
+        if debt.due_date is not None:
+            continue
         pending = max(debt.total_installments - debt.paid_installments, 0)
         if not pending:
             continue
-        row = _derived_row(
-            f"d:{debt.id}:none", "debt", today, "pago",
-            f"Cuota de {debt.name}", round(float(debt.installment_amount), 2), today,
-            action="confirm",
-            note=(f"{debt.creditor} · sin fecha fija · "
-                  + ("última cuota" if pending == 1 else f"quedan {pending} cuotas")),
-            debt_id=int(debt.id),
-            account_name=account.name if account else None,
-            **_debt_card_fields(account),
-        )
-        row["date"] = None
-        row["late"] = False
-        rows.append(row)
+        rows.append(_debt_row(
+            debt, account, None, float(debt.installment_amount), today, key=f"d:{debt.id}:none",
+            confirmable=True,
+            note=f"{debt.creditor} · sin fecha · " + ("última cuota" if pending == 1 else f"quedan {pending} cuotas"),
+        ))
     return rows
 
 
@@ -1180,6 +1246,7 @@ def confirm_debt(db: Session, telegram_user_id: int, data) -> dict:
         db=db, telegram_user_id=telegram_user_id, debt_id=data.debt_id,
         payment_date=data.payment_date, payment_method=method,
         account_name=account_name, note=(data.note or "").strip() or None,
+        amount=getattr(data, "amount", None),
     )
     return {"record_type": "debt_payment", "record_id": None, "debt_id": int(debt.id)}
 

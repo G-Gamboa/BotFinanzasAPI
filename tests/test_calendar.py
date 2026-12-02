@@ -674,7 +674,9 @@ def test_plan_waits_for_income_when_buffer_is_high(client, db, data):
             account_name="Banco BI", payment_method="transfer")
     card = _plan(client, "Visa Q")
     plan = card["plan"]
-    later = [s for s in plan["suggestions"] if s["date"] == (income_day + timedelta(days=2)).isoformat()]
+    # 2 días después del ingreso, sin pasar de la fecha de pago de la tarjeta
+    expected = min(income_day + timedelta(days=2), date.fromisoformat(card["payment_date"]))
+    later = [s for s in plan["suggestions"] if s["date"] == expected.isoformat()]
     assert later and later[0]["account"] == "Banco BI" and "Quincena" in later[0]["reason"]
     assert all(s["amount"] >= 1 for s in plan["suggestions"])
     assert plan["covered"] or plan["shortfall"] > 0

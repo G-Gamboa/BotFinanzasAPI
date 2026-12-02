@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
-    Account, CardStatementOverride, Category, CreditCardInstallmentPlan, CreditCardPayment, Debt,
+    Account, CardStatementOverride, Category, CreditCardInstallmentPlan, DebtInstallment, CreditCardPayment, Debt,
     DebtPayment, Loan, LoanPayment, LoanPerson, Movement, User, UserSetting,
 )
 
@@ -71,6 +71,14 @@ class FinanceContext:
     def debts(self) -> list[Debt]:
         # Las deudas sin fecha van al final
         return sorted(self._all(Debt), key=lambda x: (x.due_date is None, x.due_date or 0, x.id))
+
+    @cached_property
+    def debt_installments(self) -> dict[int, list[DebtInstallment]]:
+        """Cuotas de los planes de pago, por deuda y en orden."""
+        by_debt: dict[int, list[DebtInstallment]] = {}
+        for row in sorted(self._all(DebtInstallment), key=lambda r: (r.debt_id, r.number)):
+            by_debt.setdefault(row.debt_id, []).append(row)
+        return by_debt
 
     @cached_property
     def debt_payments(self) -> list[DebtPayment]:

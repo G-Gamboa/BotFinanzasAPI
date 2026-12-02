@@ -73,6 +73,7 @@ class ConfirmDebt(BaseModel):
     payment_date: str = Field(max_length=10)
     account_name: str | None = Field(default=None, max_length=100)
     payment_method: PayMethod | None = None
+    amount: float | None = Field(default=None, gt=0)  # solo deudas de abonos
     note: str | None = Field(default=None, max_length=300)
 
 
