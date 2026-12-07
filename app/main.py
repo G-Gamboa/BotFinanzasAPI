@@ -1,5 +1,6 @@
 import logging
 import logging.config
+from contextlib import AsyncExitStack
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,8 +11,9 @@ from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy import text
 
 from app.config import get_settings
-from app.db.database import engine
+from app.db.database import SessionLocal, engine
 from app.limiter import limiter
+from app.mcp.server import attach_mcp
 from app.routers.admin import router as admin_router
 from app.routers.health import router as health_router
 from app.routers.registration import router as registration_router
@@ -225,6 +227,26 @@ _STARTUP_MIGRATIONS = [
         applied_at TIMESTAMPTZ DEFAULT NOW()
     )
     """,
+    # Servidor MCP: clientes OAuth de Claude y códigos/tokens emitidos (solo su hash)
+    """
+    CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
+        client_id  TEXT PRIMARY KEY,
+        info       TEXT NOT NULL,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mcp_oauth_grants (
+        token_hash TEXT PRIMARY KEY,
+        kind       TEXT NOT NULL,
+        client_id  TEXT NOT NULL,
+        scopes     TEXT NOT NULL DEFAULT '',
+        expires_at BIGINT NOT NULL,
+        data       TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_mcp_oauth_grants_client ON mcp_oauth_grants (client_id)",
 ]
 
 async def _store_event_loop() -> None:
@@ -260,10 +282,25 @@ def _run_calendar_seed() -> None:
         db.close()
 
 
+_mcp_stack = AsyncExitStack()
+
+
+async def _start_mcp() -> None:
+    """El servidor MCP (si está encendido) necesita su administrador de sesiones corriendo."""
+    mcp_server = getattr(app.state, "mcp_server", None)
+    if mcp_server is not None:
+        await _mcp_stack.enter_async_context(mcp_server.session_manager.run())
+
+
+async def _stop_mcp() -> None:
+    await _mcp_stack.aclose()
+
+
 app = FastAPI(
     title="Bot Finanzas API",
     version="2.0.0",
-    on_startup=[_store_event_loop, _run_startup_migrations, _run_calendar_seed],
+    on_startup=[_store_event_loop, _run_startup_migrations, _run_calendar_seed, _start_mcp],
+    on_shutdown=[_stop_mcp],
 )
 
 app.state.limiter = limiter
@@ -298,3 +335,6 @@ app.include_router(vault_router)
 app.include_router(bootstrap_router)
 app.include_router(calendar_router)
 app.include_router(shared_goals_router)
+
+# Conector de Claude (MCP). Va al final: sus rutas no tapan ninguna de la API.
+app.state.mcp_server = attach_mcp(app, settings, SessionLocal)

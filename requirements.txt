@@ -9,3 +9,4 @@ pytz
 slowapi
 python-dateutil
 pypdf==5.1.0
+mcp>=2.3,<3
