@@ -58,6 +58,28 @@ class Settings(BaseSettings):
     registration_stars_price: int = Field(default=100, alias="REGISTRATION_STARS_PRICE")
     telegram_webhook_secret: str = Field(default="", alias="TELEGRAM_WEBHOOK_SECRET")
     cron_secret: str = Field(default="", alias="CRON_SECRET")
+    # Servidor MCP para conectar Claude como conector personalizado.
+    # Queda apagado mientras falte cualquiera de los tres.
+    # MCP_PUBLIC_URL: dirección pública de esta API, sin "/" al final (https://...up.railway.app)
+    # MCP_PASSWORD: clave que se escribe una vez al conectar Claude
+    # MCP_TELEGRAM_USER_ID: el usuario del bot sobre el que trabaja Claude
+    mcp_public_url: str = Field(default="", alias="MCP_PUBLIC_URL")
+    mcp_password: str = Field(default="", alias="MCP_PASSWORD")
+    mcp_telegram_user_id: int | None = Field(default=None, alias="MCP_TELEGRAM_USER_ID")
+
+    @property
+    def mcp_enabled(self) -> bool:
+        return bool(self.mcp_public_url and self.mcp_password and self.mcp_telegram_user_id)
+
+    @field_validator("mcp_public_url", mode="before")
+    @classmethod
+    def strip_trailing_slash(cls, v: object) -> str:
+        return str(v or "").strip().rstrip("/")
+
+    @field_validator("mcp_telegram_user_id", mode="before")
+    @classmethod
+    def empty_user_id(cls, v: object) -> object:
+        return None if v in ("", None) else v
 
     @field_validator("admin_telegram_ids", "private_palette_user_ids", mode="before")
     @classmethod
