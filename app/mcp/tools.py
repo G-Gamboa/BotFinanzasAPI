@@ -21,6 +21,7 @@ from app.services import calendar_service as svc
 from app.services.calendar_reminders import KIND_LABEL, _q, _short
 from app.services.finance_context import FinanceContext
 from app.services.finance_db_service import build_cc_balances, build_saldos_map, today_gt
+from app.services.history_service import build_history
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,7 @@ Notifier = Callable[[int, str], None]
 INSTRUCTIONS = """\
 Calendario financiero del bot de finanzas en Telegram (montos en quetzales, Guatemala).
 - Usa ver_mes para ver lo planeado del mes, el efectivo proyectado y los item_id antes de editar.
+- ver_historial muestra lo que ya está registrado; úsalo para revisar antes de marcar algo como hecho.
 - Tipos: ingreso (entra dinero), pago (sale en efectivo o transferencia), cargo_tc (consumo con tarjeta),
   abono (pago a la tarjeta) y recordatorio (solo aviso, no mueve dinero).
 - Las filas con "origen" (cuotas de deudas, cortes y pagos de tarjeta, visacuotas, cobros) las calcula el bot:
@@ -125,6 +127,23 @@ def _row(r: dict) -> dict:
         out["categoria"] = r["category_name"]
     if r.get("account_name"):
         out["cuenta"] = r["account_name"]
+    return out
+
+
+_HISTORY_FIELDS = (
+    ("movement_type", "tipo"), ("subtype", "subtipo"), ("amount", "monto_q"),
+    ("destination_amount", "monto_destino"), ("source_account", "desde"), ("target_account", "hacia"),
+    ("transfer_account", "cuenta_transferencia"), ("category_name", "categoria"),
+    ("loan_person_name", "persona"), ("debt_name", "deuda"), ("payment_method", "metodo_pago"),
+    ("credit_card_account_name", "tarjeta"), ("note", "nota"),
+)
+
+
+def _history_row(item: dict) -> dict:
+    out: dict[str, Any] = {"fecha": item["movement_date"]}
+    for key, label in _HISTORY_FIELDS:
+        if item.get(key) not in (None, ""):
+            out[label] = item[key]
     return out
 
 
@@ -225,6 +244,28 @@ class CalendarTools:
                              for a in _active_cards(ctx)],
                 "categorias_ingreso": sorted(c.name for c in cats if c.kind == "ING"),
                 "categorias_egreso": sorted(c.name for c in cats if c.kind == "EGR"),
+            }
+        return self._run(fn)
+
+    def ver_historial(self, desde: str | None = None, hasta: str | None = None,
+                      tipo: Literal["ING", "EGR", "MOV"] | None = None, categoria: str | None = None,
+                      texto: str | None = None, monto_min: float | None = None, monto_max: float | None = None,
+                      limite: int = 50, pagina: int = 1) -> dict:
+        limite = max(1, min(limite, 200))
+        pagina = max(1, pagina)
+
+        def fn(db: Session):
+            res = build_history(
+                db, self.uid, date_from=desde, date_to=hasta, movement_type=tipo, category_name=categoria,
+                note=texto, amount_min=monto_min, amount_max=monto_max,
+                limit=limite, offset=(pagina - 1) * limite,
+            )
+            return {
+                "movimientos": [_history_row(i) for i in res["items"]],
+                "en_esta_pagina": res["total"],
+                "total": res["total_count"],
+                "pagina": pagina,
+                "hay_mas": pagina * limite < res["total_count"],
             }
         return self._run(fn)
 
@@ -390,6 +431,23 @@ def register_tools(server: MCPServer, tools: CalendarTools) -> None:
     def ver_cuentas_y_categorias() -> dict:
         """Nombres válidos de cuentas, tarjetas y categorías, para usarlos al agregar o marcar movimientos."""
         return tools.ver_cuentas_y_categorias()
+
+    @server.tool(annotations=_READ)
+    def ver_historial(
+        desde: Annotated[str | None, Field(description="Desde esta fecha, AAAA-MM-DD.")] = None,
+        hasta: Annotated[str | None, Field(description="Hasta esta fecha, AAAA-MM-DD.")] = None,
+        tipo: Annotated[Literal["ING", "EGR", "MOV"] | None, Field(
+            description="ING ingresos, EGR egresos, MOV transferencias entre cuentas.")] = None,
+        categoria: str | None = None,
+        texto: Annotated[str | None, Field(description="Busca en la nota del movimiento.")] = None,
+        monto_min: float | None = None,
+        monto_max: float | None = None,
+        limite: Annotated[int, Field(description="Cuántos por página, hasta 200.")] = 50,
+        pagina: int = 1,
+    ) -> dict:
+        """Movimientos registrados en el bot (ingresos, egresos, transferencias, cobros y pagos de deudas),
+        del más reciente al más viejo. No incluye los anulados."""
+        return tools.ver_historial(desde, hasta, tipo, categoria, texto, monto_min, monto_max, limite, pagina)
 
     @server.tool(annotations=_WRITE)
     def agregar_programado(
