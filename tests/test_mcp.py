@@ -133,6 +133,31 @@ def test_marcar_hecho_registra_con_lo_sugerido(tools, factory, sent):
     assert len(sent) == 4
 
 
+def test_historial_muestra_lo_registrado(tools):
+    sueldo = tools.agregar_programado("ingreso", "Sueldo", fecha=today_gt().isoformat(), monto=1000,
+                                      categoria="Salario", metodo_pago="cash")
+    tools.marcar_hecho(sueldo["item_id"])
+    pago = tools.agregar_programado("pago", "Luisa", fecha=today_gt().isoformat(), monto=150,
+                                    categoria="Alimentación", metodo_pago="cash")
+    tools.marcar_hecho(pago["item_id"])
+
+    todo = tools.ver_historial()
+    assert todo["total"] == 2 and todo["hay_mas"] is False
+    assert todo["movimientos"][0]["fecha"] == today_gt().isoformat()
+    egresos = tools.ver_historial(tipo="EGR")
+    assert [m["nota"] for m in egresos["movimientos"]] == ["Luisa"]
+    assert egresos["movimientos"][0]["monto_q"] == 150
+    assert egresos["movimientos"][0]["desde"] == "Efectivo"
+    assert tools.ver_historial(texto="sueldo")["movimientos"][0]["tipo"] == "ING"
+    pagina = tools.ver_historial(limite=1)
+    assert pagina["en_esta_pagina"] == 1 and pagina["hay_mas"] is True
+
+
+def test_historial_fechas_al_reves_da_error(tools):
+    with pytest.raises(ToolError, match="date_from no puede ser mayor"):
+        tools.ver_historial(desde="2026-12-31", hasta="2026-12-01")
+
+
 def test_pago_sin_saldo_devuelve_el_error_del_bot(tools):
     res = tools.agregar_programado("pago", "Kristy", fecha=today_gt().isoformat(), monto=329,
                                    categoria="Alimentación", metodo_pago="cash")
@@ -310,7 +335,7 @@ def test_flujo_completo_y_herramientas(mcp_client, factory, sent):
     listed = _rpc(mcp_client, tokens["access_token"], "tools/list", rid=2)
     assert listed.status_code == 200, listed.text
     names = {t["name"] for t in listed.json()["result"]["tools"]}
-    assert names == {"ver_mes", "ver_saldos", "ver_cuentas_y_categorias", "agregar_programado",
+    assert names == {"ver_mes", "ver_saldos", "ver_cuentas_y_categorias", "ver_historial", "agregar_programado",
                      "editar_programado", "ajustar_fecha", "marcar_hecho", "quitar_programado"}
 
     call = _rpc(mcp_client, tokens["access_token"], "tools/call", {
