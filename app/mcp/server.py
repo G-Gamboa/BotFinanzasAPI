@@ -25,6 +25,22 @@ logger = logging.getLogger(__name__)
 MCP_PATH = "/mcp"
 
 
+class _NamedASGI:
+    """App ASGI con nombre.
+
+    SlowAPIMiddleware identifica cada ruta por el __name__ de su endpoint, y las rutas del SDK
+    de MCP usan objetos (middlewares) que no lo tienen: sin esto responden 500.
+    """
+
+    def __init__(self, app, name: str):
+        self.app = app
+        self.__name__ = name
+        self.__module__ = __name__
+
+    async def __call__(self, scope, receive, send):
+        await self.app(scope, receive, send)
+
+
 def build_mcp_server(settings: Settings, session_factory: Callable[[], Session],
                      notifier: Notifier | None = None) -> tuple[MCPServer, BotOAuthProvider]:
     base = settings.mcp_public_url
@@ -67,13 +83,15 @@ def attach_mcp(app: FastAPI, settings: Settings, session_factory: Callable[[], S
     # Las rutas van directo en la app (no como Mount en "/"), para no cambiar las respuestas
     # del resto de la API. El middleware de autenticación del SDK envuelve solo /mcp.
     for route in sub_app.routes:
-        if isinstance(route, Route) and route.path == MCP_PATH:
-            endpoint = route.endpoint
+        if not isinstance(route, Route):  # pragma: no cover - el SDK solo arma Route
+            app.router.routes.append(route)
+            continue
+        endpoint = route.endpoint
+        if route.path == MCP_PATH:
             for middleware in reversed(sub_app.user_middleware):
                 endpoint = middleware.cls(endpoint, *middleware.args, **middleware.kwargs)
-            app.router.routes.append(Route(MCP_PATH, endpoint=endpoint))
-        else:
-            app.router.routes.append(route)
+        name = "mcp_" + (route.path.strip("/").replace("/", "_").replace(".", "").replace("-", "_") or "root")
+        app.router.routes.append(Route(route.path, endpoint=_NamedASGI(endpoint, name), methods=route.methods))
     app.include_router(build_login_router(provider))
     logger.info("MCP encendido en %s%s", settings.mcp_public_url, MCP_PATH)
     return server

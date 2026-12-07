@@ -8,8 +8,12 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
 from sqlalchemy import select
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy.orm import sessionmaker
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -194,7 +198,14 @@ def mcp_client(factory, test_user, user_accounts, user_categories, sent):
     for key in [k for k in limiter._route_limits if k.endswith("login_submit")]:
         del limiter._route_limits[key]
     limiter.reset()
+    # Mismos middlewares que app.main, para probar las rutas como corren en producción
     app = FastAPI()
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    app.add_middleware(SlowAPIMiddleware)
+    app.add_middleware(CORSMiddleware, allow_origins=["https://g-gamboa.github.io"], allow_credentials=False,
+                       allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+                       allow_headers=["Authorization", "Content-Type"])
     server = attach_mcp(app, settings, factory, notifier=lambda uid, text: sent.append((uid, text)))
     holder = {}
 
