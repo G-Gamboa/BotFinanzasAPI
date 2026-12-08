@@ -19,7 +19,7 @@ from sqlalchemy.orm import sessionmaker
 from mcp.server.mcpserver.exceptions import ToolError
 
 from app.config import Settings
-from app.db.models import Account, McpOAuthGrant, Movement, ScheduledItem
+from app.db.models import Account, Debt, McpOAuthGrant, Movement, ScheduledItem
 from app.limiter import limiter
 from app.mcp.server import attach_mcp
 from app.mcp.tools import CalendarTools
@@ -210,6 +210,102 @@ def test_saldos_y_catalogos(tools, card):
     assert cat["tarjetas"][0]["nombre"] == "Visa BI"
 
 
+# ── Registro directo ───────────────────────────────────────────────────────────
+
+@pytest.fixture
+def banco(db, test_user):
+    acc = Account(user_id=test_user.id, name="Zigi", account_type="bank", currency="GTQ",
+                  is_active=True, is_system=False, sort_order=2)
+    db.add(acc)
+    db.commit()
+    return acc
+
+
+def test_registrar_ingreso_y_egreso_en_efectivo(tools, factory, sent):
+    ing = tools.registrar_movimiento("ingreso", 1000, categoria="Salario", nota="Sueldo")
+    assert ing["registro"] == "movimiento" and ing["id"]
+    egr = tools.registrar_movimiento("egreso", 150, categoria="Alimentación", nota="Luisa")
+    assert egr["mensaje"].startswith("Registrado: Egreso · Luisa · Q150.00 · Alimentación · Efectivo")
+    assert tools.ver_saldos()["cuentas"]["Efectivo"] == 850
+    # No crea nada en el calendario y avisa una sola vez por registro
+    with factory() as db:
+        assert db.scalar(select(ScheduledItem)) is None
+    assert len(sent) == 2
+
+
+def test_registrar_gasto_con_tarjeta(tools, card, factory):
+    res = tools.registrar_movimiento("egreso", 50, categoria="Alimentación", tarjeta="Visa", nota="Gasolina")
+    with factory() as db:
+        mov = db.get(Movement, res["id"])
+        assert mov.payment_method == "credit_card" and mov.credit_card_account_id == card.id
+    assert tools.ver_saldos()["tarjetas"][0]["disponible_q"] == 4950
+
+
+def test_tarjeta_en_quetzales_rechaza_dolares(tools, card):
+    with pytest.raises(ToolError, match="quetzales"):
+        tools.registrar_movimiento("egreso", 5, categoria="Alimentación", tarjeta="Visa BI", moneda="USD")
+
+
+def test_egreso_sin_categoria_pide_categoria(tools):
+    with pytest.raises(ToolError, match="categoría"):
+        tools.registrar_movimiento("egreso", 10)
+
+
+def test_transferencia_entre_cuentas(tools, banco):
+    tools.registrar_movimiento("ingreso", 500, categoria="Salario", metodo_pago="transfer", cuenta="Zigi")
+    res = tools.registrar_movimiento("transferencia", 200, desde="Zigi", hacia="Efectivo", nota="Retiro")
+    assert "Transferencia" in res["mensaje"] and "Zigi -> Efectivo" in res["mensaje"]
+    cuentas = tools.ver_saldos()["cuentas"]
+    assert cuentas["Zigi"] == 300 and cuentas["Efectivo"] == 200
+
+
+def test_transferencia_especial_pide_direccion(tools):
+    with pytest.raises(ToolError, match="Indica la dirección"):
+        tools.registrar_movimiento("transferencia", 100, subtipo="ahorro", desde="Efectivo")
+
+
+def test_abonar_tarjeta_y_anular(tools, card):
+    tools.registrar_movimiento("ingreso", 1000, categoria="Salario")
+    tools.registrar_movimiento("egreso", 300, categoria="Alimentación", tarjeta="Visa BI")
+    abono = tools.abonar_tarjeta(200, cuenta="Efectivo")
+    assert abono["registro"] == "abono_tarjeta"
+    saldos = tools.ver_saldos()
+    assert saldos["tarjetas"][0]["disponible_q"] == 4900 and saldos["cuentas"]["Efectivo"] == 800
+    tools.anular_registro("abono_tarjeta", abono["id"], motivo="prueba")
+    saldos = tools.ver_saldos()
+    assert saldos["tarjetas"][0]["disponible_q"] == 4700 and saldos["cuentas"]["Efectivo"] == 1000
+
+
+def test_editar_y_anular_movimiento(tools):
+    tools.registrar_movimiento("ingreso", 1000, categoria="Salario")
+    egr = tools.registrar_movimiento("egreso", 150, categoria="Alimentación", nota="Cena")
+    tools.editar_movimiento(egr["id"], monto=120)
+    assert tools.ver_saldos()["cuentas"]["Efectivo"] == 880
+    hist = tools.ver_historial(tipo="EGR")["movimientos"][0]
+    assert hist["id"] == egr["id"] and hist["registro"] == "movimiento" and hist["monto_q"] == 120
+    tools.anular_registro("movimiento", egr["id"])
+    assert tools.ver_saldos()["cuentas"]["Efectivo"] == 1000
+    assert tools.ver_historial(tipo="EGR")["total"] == 0
+
+
+def test_pagar_deuda_aparece_con_su_id(tools, db, test_user):
+    tools.registrar_movimiento("ingreso", 1000, categoria="Salario")
+    debt = Debt(user_id=test_user.id, name="Moto", creditor="Banco", due_date=today_gt() + timedelta(days=3),
+                installment_amount=312.5, total_installments=6, paid_installments=2,
+                status="active", payment_frequency="monthly")
+    db.add(debt)
+    db.commit()
+    due = today_gt() + timedelta(days=3)
+    mes = tools.ver_mes(due.year, due.month)
+    row = next(r for r in mes["movimientos"] if r.get("deuda_id") == debt.id)
+    assert row["origen"] == "debt"
+    res = tools.pagar_deuda(debt.id, metodo_pago="cash")
+    assert "Pago de deuda: Moto" in res["mensaje"]
+    assert tools.ver_saldos()["cuentas"]["Efectivo"] == 687.5
+    pago = tools.ver_historial(tipo="EGR")["movimientos"][0]
+    assert pago["registro"] == "pago_deuda" and pago["deuda"] == "Moto"
+
+
 # ── Conexión de Claude: OAuth completo y llamadas MCP ─────────────────────────
 
 @pytest.fixture
@@ -336,7 +432,9 @@ def test_flujo_completo_y_herramientas(mcp_client, factory, sent):
     assert listed.status_code == 200, listed.text
     names = {t["name"] for t in listed.json()["result"]["tools"]}
     assert names == {"ver_mes", "ver_saldos", "ver_cuentas_y_categorias", "ver_historial", "agregar_programado",
-                     "editar_programado", "ajustar_fecha", "marcar_hecho", "quitar_programado"}
+                     "editar_programado", "ajustar_fecha", "marcar_hecho", "quitar_programado",
+                     "registrar_movimiento", "abonar_tarjeta", "pagar_deuda", "editar_movimiento",
+                     "anular_registro"}
 
     call = _rpc(mcp_client, tokens["access_token"], "tools/call", {
         "name": "agregar_programado",
