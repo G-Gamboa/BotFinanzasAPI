@@ -1,10 +1,11 @@
-"""Herramientas MCP sobre el calendario del bot.
+"""Herramientas MCP sobre el calendario y los movimientos del bot.
 
 Cada herramienta abre su propia sesión de base, usa los mismos servicios que la
 Mini App y, si cambia algo, avisa por Telegram y refresca la Mini App abierta.
 """
 import logging
-from datetime import date
+from collections import defaultdict
+from datetime import date, timedelta
 from typing import Annotated, Any, Callable, Literal
 
 from pydantic import Field, ValidationError
@@ -17,11 +18,14 @@ from mcp.types import ToolAnnotations
 
 from app.db.models import ScheduledOccurrence
 from app.schemas.calendar import ConfirmScheduled, ScheduledItemCreate, ScheduledItemUpdate
+from app.schemas.transactions import CreditCardPaymentRequest, MovementCreateRequest
 from app.services import calendar_service as svc
 from app.services.calendar_reminders import KIND_LABEL, _q, _short
 from app.services.finance_context import FinanceContext
 from app.services.finance_db_service import build_cc_balances, build_saldos_map, today_gt
 from app.services.history_service import build_history
+from app.services.loan_collection_service import list_collections
+from app.services.transaction_service import create_movement, create_tc_payment
 
 logger = logging.getLogger(__name__)
 
@@ -32,20 +36,31 @@ Kind = Literal["ingreso", "pago", "abono", "cargo_tc", "recordatorio"]
 Recurrence = Literal["none", "weekly", "biweekly", "monthly"]
 Currency = Literal["GTQ", "USD"]
 PayMethod = Literal["cash", "transfer", "credit_card"]
+MovKind = Literal["ingreso", "gasto", "transferencia", "abono_tc"]
+
+MOV_LABEL = {"ingreso": "Ingreso", "gasto": "Gasto", "transferencia": "Transferencia",
+             "abono_tc": "Abono a tarjeta"}
+FREQ_LABEL = {"weekly": "semanal", "biweekly": "quincenal", "monthly": "mensual"}
 
 Notifier = Callable[[int, str], None]
 
 INSTRUCTIONS = """\
-Calendario financiero del bot de finanzas en Telegram (montos en quetzales, Guatemala).
+Calendario financiero y movimientos del bot de finanzas en Telegram (montos en quetzales, Guatemala).
 - Usa ver_mes para ver lo planeado del mes, el efectivo proyectado y los item_id antes de editar.
-- ver_historial muestra lo que ya está registrado; úsalo para revisar antes de marcar algo como hecho.
-- Tipos: ingreso (entra dinero), pago (sale en efectivo o transferencia), cargo_tc (consumo con tarjeta),
-  abono (pago a la tarjeta) y recordatorio (solo aviso, no mueve dinero).
+- ver_historial muestra lo que ya está registrado; úsalo para revisar antes de marcar algo como hecho
+  o de registrar algo nuevo, para no duplicarlo.
+- Tipos del calendario: ingreso (entra dinero), pago (sale en efectivo o transferencia), cargo_tc (consumo
+  con tarjeta), abono (pago a la tarjeta) y recordatorio (solo aviso, no mueve dinero).
 - Las filas con "origen" (cuotas de deudas, cortes y pagos de tarjeta, visacuotas, cobros) las calcula el bot:
   no tienen item_id y no se editan con estas herramientas.
 - Fechas siempre en formato AAAA-MM-DD.
-- marcar_hecho registra el movimiento real en el bot (salvo registrar=false): úsalo solo cuando el usuario
-  confirme que el movimiento ya ocurrió.
+- marcar_hecho registra el movimiento real de algo que está en el calendario (salvo registrar=false).
+- registrar_movimiento registra directo en el bot algo que no está en el calendario (un gasto del día,
+  un ingreso suelto, una transferencia o un abono a tarjeta), sin crear nada en el calendario. Si el
+  movimiento sí está planeado en ver_mes, usa marcar_hecho en su lugar para no registrarlo dos veces.
+- Registra o marca como hecho solo cuando el usuario confirme que el movimiento ya ocurrió.
+- ver_prestamos muestra lo que otras personas te deben. Los préstamos con "tarjeta" son consumos de
+  otras personas con tus tarjetas: forman parte del saldo de esa tarjeta pero los paga esa persona.
 """
 
 
@@ -147,6 +162,66 @@ def _history_row(item: dict) -> dict:
     return out
 
 
+def _movement_date(fecha: str | None) -> date:
+    """Fecha de un movimiento real: por defecto hoy, hasta 7 días adelante como en la Mini App."""
+    if not fecha:
+        return today_gt()
+    try:
+        when = date.fromisoformat(fecha)
+    except ValueError:
+        raise ValueError("La fecha debe usar formato AAAA-MM-DD.")
+    if when > today_gt() + timedelta(days=7):
+        raise ValueError("La fecha no puede ser más de 7 días en el futuro.")
+    return when
+
+
+def _card(ctx: FinanceContext, tarjeta: str | None):
+    card_id = _card_id(ctx, tarjeta, True)
+    if card_id is None:
+        names = ", ".join(c.name for c in _active_cards(ctx)) or "ninguna"
+        raise ValueError(f"Indica la tarjeta. Tarjetas activas: {names}.")
+    return ctx.account_by_id[card_id]
+
+
+def _money(amount: float, currency: str) -> str:
+    return f"${amount:,.2f}" if currency == "USD" else _q(amount)
+
+
+def _collection_row(item: dict) -> dict:
+    out: dict[str, Any] = {"persona": item["person"], "concepto": item["concept"], "saldo_q": item["balance"]}
+    if item["upcoming"] > 0:
+        out["visacuotas_por_cargar_q"] = item["upcoming"]
+    if item["is_tc"]:
+        out["tarjeta"] = item["card_name"]
+    if item["is_visacuota"]:
+        out["cuota_mensual_q"] = item["default_amount"]
+    plan = item.get("plan")
+    if plan:
+        out["plan_de_cobro"] = {
+            "cuota_q": plan["installment_amount"],
+            "frecuencia": FREQ_LABEL.get(plan["frequency"], plan["frequency"]),
+            "proximo_cobro": plan["next_due_date"],
+        }
+    return out
+
+
+def _loans_by_card(items: list[dict]) -> dict[str, dict]:
+    """Por tarjeta: cuánto de su saldo es de otras personas y cuánto falta por cargar en visacuotas."""
+    cards: dict[str, dict] = defaultdict(lambda: {"saldo_q": 0.0, "visacuotas_por_cargar_q": 0.0, "personas": []})
+    for item in items:
+        if not item["is_tc"] or not item["card_name"]:
+            continue
+        card = cards[item["card_name"]]
+        card["saldo_q"] += item["balance"]
+        card["visacuotas_por_cargar_q"] += item["upcoming"]
+        if item["person"] not in card["personas"]:
+            card["personas"].append(item["person"])
+    for card in cards.values():
+        card["saldo_q"] = round(card["saldo_q"], 2)
+        card["visacuotas_por_cargar_q"] = round(card["visacuotas_por_cargar_q"], 2)
+    return dict(cards)
+
+
 # ── Herramientas ───────────────────────────────────────────────────────────────
 
 class CalendarTools:
@@ -177,8 +252,8 @@ class CalendarTools:
         finally:
             db.close()
 
-    def _changed(self, line: str) -> str:
-        self._notify(self.uid, f"Claude actualizó tu calendario:\n- {line}")
+    def _changed(self, line: str, header: str = "Claude actualizó tu calendario:") -> str:
+        self._notify(self.uid, f"{header}\n- {line}")
         return line
 
     # Lectura
@@ -222,16 +297,31 @@ class CalendarTools:
             types = {a.name: a.account_type for a in ctx.accounts if a.is_active}
             saldos = build_saldos_map(db, self.uid, ctx)
             cuentas = {name: round(v, 2) for name, v in saldos.items() if types.get(name) in LIQUID_TYPES}
+            lent = _loans_by_card(list_collections(db, self.uid, ctx)["items"])
             tarjetas = []
             for c in build_cc_balances(db, self.uid, ctx):
                 limit = c.get("credit_limit")
-                tarjetas.append({
+                row = {
                     "id": c["id"], "nombre": c["name"], "saldo_q": c["balance_gtq"], "limite_q": limit,
                     "disponible_q": round(limit - c["balance_gtq"], 2) if limit is not None else None,
                     "contado_pendiente_q": c.get("pending_to_pay_gtq"),
                     "ultimo_corte": c.get("last_close_date"), "dia_de_pago": c.get("payment_due_day"),
-                })
+                }
+                if c["name"] in lent:
+                    row["de_prestamos_q"] = lent[c["name"]]["saldo_q"]
+                tarjetas.append(row)
             return {"efectivo_total_q": round(sum(cuentas.values()), 2), "cuentas": cuentas, "tarjetas": tarjetas}
+        return self._run(fn)
+
+    def ver_prestamos(self) -> dict:
+        def fn(db: Session):
+            items = list_collections(db, self.uid)["items"]
+            return {
+                "total_por_cobrar_q": round(sum(i["balance"] for i in items), 2),
+                "visacuotas_por_cargar_q": round(sum(i["upcoming"] for i in items), 2),
+                "prestamos": [_collection_row(i) for i in items],
+                "por_tarjeta": [{"tarjeta": name, **data} for name, data in _loans_by_card(items).items()],
+            }
         return self._run(fn)
 
     def ver_cuentas_y_categorias(self) -> dict:
@@ -388,6 +478,81 @@ class CalendarTools:
         line = self._run(fn)
         return {"ok": True, "item_id": item_id, "mensaje": self._changed(f"Hecho: {line}")}
 
+    def registrar_movimiento(self, tipo: MovKind, monto: float, fecha: str | None = None,
+                             categoria: str | None = None, cuenta: str | None = None,
+                             cuenta_destino: str | None = None, metodo_pago: PayMethod | None = None,
+                             tarjeta: str | None = None, moneda: Currency = "GTQ",
+                             monto_destino: float | None = None, dolares_abonados: float | None = None,
+                             nota: str | None = None) -> dict:
+        def fn(db: Session):
+            ctx = FinanceContext(db, self.uid)
+            when = _movement_date(fecha)
+            day = when.isoformat()
+            note = (nota or "").strip() or None
+            with_card = tipo == "gasto" and (metodo_pago == "credit_card" or (metodo_pago is None and bool(tarjeta)))
+            if moneda != "GTQ" and not with_card:
+                raise ValueError("moneda solo aplica a gastos con tarjeta; lo demás va en quetzales.")
+            if monto_destino is not None and tipo != "transferencia":
+                raise ValueError("monto_destino solo aplica a transferencias.")
+            if dolares_abonados is not None and tipo != "abono_tc":
+                raise ValueError("dolares_abonados solo aplica a abonos a tarjeta.")
+            shown = _q(monto)
+
+            if tipo in ("ingreso", "gasto"):
+                if not categoria:
+                    raise ValueError("Indica la categoría (ver_cuentas_y_categorias da los nombres).")
+                if tipo == "ingreso" and (metodo_pago == "credit_card" or tarjeta):
+                    raise ValueError("Un ingreso entra a una cuenta, no a una tarjeta.")
+                if not (cuenta or metodo_pago or tarjeta):
+                    raise ValueError("Indica la cuenta, o la tarjeta si fue con tarjeta.")
+                if with_card:
+                    card = _card(ctx, tarjeta)
+                    amount, amount_foreign = svc.card_charge(card, monto, moneda, svc._Lookups(ctx).rate_default)
+                    req = MovementCreateRequest(
+                        telegram_user_id=self.uid, movement_type="EGR", movement_date=day, amount=amount,
+                        amount_foreign=amount_foreign, note=note, category_name=categoria,
+                        payment_method="credit_card", credit_card_account_id=card.id,
+                    )
+                    where, shown = card.name, _money(monto, moneda)
+                else:
+                    method, account_name = svc._liquid_payment(metodo_pago, cuenta)
+                    req = MovementCreateRequest(
+                        telegram_user_id=self.uid, movement_type="ING" if tipo == "ingreso" else "EGR",
+                        movement_date=day, amount=monto, note=note, category_name=categoria,
+                        payment_method=method, account_name=account_name,
+                    )
+                    where = account_name
+                record, record_type, concept = create_movement(db, req), "movimiento", note or categoria
+
+            elif tipo == "transferencia":
+                if not cuenta or not cuenta_destino:
+                    raise ValueError("Indica la cuenta de origen (cuenta) y la de destino (cuenta_destino).")
+                record = create_movement(db, MovementCreateRequest(
+                    telegram_user_id=self.uid, movement_type="MOV", movement_date=day, amount=monto, note=note,
+                    mov_subtype="NORMAL", mov_direction="NORMAL", source_account_name=cuenta,
+                    target_account_name=cuenta_destino, destination_amount=monto_destino,
+                ))
+                record_type, concept, where = "movimiento", note or "Entre cuentas", f"{cuenta} a {cuenta_destino}"
+
+            else:  # abono_tc
+                card = _card(ctx, tarjeta)
+                if not cuenta:
+                    raise ValueError("Indica la cuenta de donde sale el abono.")
+                svc.check_card_payment(card, dolares_abonados)
+                record = create_tc_payment(db, CreditCardPaymentRequest(
+                    telegram_user_id=self.uid, credit_card_account_id=card.id, amount=monto,
+                    amount_usd=dolares_abonados, payment_date=day, account_name=cuenta, note=note,
+                ))
+                record_type, concept, where = "abono_tc", card.name, f"desde {cuenta}"
+                if dolares_abonados:
+                    shown += f" ({_money(dolares_abonados, 'USD')})"
+
+            line = " · ".join([f"{MOV_LABEL[tipo]}: {concept}", shown, where, _short(when)])
+            return record_type, int(record.id), line
+        record_type, record_id, line = self._run(fn)
+        return {"ok": True, "registro": record_type, "id": record_id,
+                "mensaje": self._changed(line, "Claude registró un movimiento:")}
+
     def quitar_programado(self, item_id: int) -> dict:
         def fn(db: Session):
             ctx = FinanceContext(db, self.uid)
@@ -448,6 +613,13 @@ def register_tools(server: MCPServer, tools: CalendarTools) -> None:
         """Movimientos registrados en el bot (ingresos, egresos, transferencias, cobros y pagos de deudas),
         del más reciente al más viejo. No incluye los anulados."""
         return tools.ver_historial(desde, hasta, tipo, categoria, texto, monto_min, monto_max, limite, pagina)
+
+    @server.tool(annotations=_READ)
+    def ver_prestamos() -> dict:
+        """Préstamos dados que siguen pendientes, por persona y concepto: saldo por cobrar, tarjeta con la que
+        se dio (préstamos en TC), visacuotas que aún no se cargan, cuota mensual y plan de cobro. Incluye un
+        resumen por tarjeta de cuánto de su saldo es de otras personas."""
+        return tools.ver_prestamos()
 
     @server.tool(annotations=_WRITE)
     def agregar_programado(
@@ -532,6 +704,36 @@ def register_tools(server: MCPServer, tools: CalendarTools) -> None:
         (afecta saldos). Úsalo solo cuando el usuario confirme que ya ocurrió."""
         return tools.marcar_hecho(item_id, fecha, fecha_pago, monto, registrar, cuenta, categoria,
                                   metodo_pago, tarjeta, moneda_cargo, dolares_abonados, nota)
+
+    @server.tool(annotations=_WRITE)
+    def registrar_movimiento(
+        tipo: Annotated[MovKind, Field(description="ingreso, gasto, transferencia (entre cuentas propias) "
+                                                   "o abono_tc (pago a una tarjeta).")],
+        monto: Annotated[float, Field(gt=0, description="Monto en quetzales. En un gasto con tarjeta, en la "
+                                                        "moneda indicada. En un abono_tc, los quetzales que "
+                                                        "salen de la cuenta.")],
+        fecha: Annotated[str | None, Field(description="Día en que ocurrió, AAAA-MM-DD. Por defecto hoy.")] = None,
+        categoria: Annotated[str | None, Field(description="Obligatoria en ingreso y gasto.")] = None,
+        cuenta: Annotated[str | None, Field(description="Ingreso: a dónde entra. Gasto: de dónde sale (si no "
+                                                        "fue con tarjeta). Transferencia: cuenta de origen. "
+                                                        "Abono_tc: cuenta con la que se paga.")] = None,
+        cuenta_destino: Annotated[str | None, Field(description="Solo transferencia: cuenta que recibe.")] = None,
+        metodo_pago: Annotated[PayMethod | None, Field(description="cash, transfer o credit_card. Si se omite, "
+                                                                   "sale de la cuenta o la tarjeta.")] = None,
+        tarjeta: Annotated[str | None, Field(description="Gasto con tarjeta o abono_tc: nombre o id. Si hay una "
+                                                         "sola tarjeta activa no hace falta.")] = None,
+        moneda: Annotated[Currency, Field(description="Solo gasto con tarjeta: moneda del cargo.")] = "GTQ",
+        monto_destino: Annotated[float | None, Field(description="Solo transferencia: lo que llega, si es "
+                                                                 "distinto (cambio de moneda).")] = None,
+        dolares_abonados: Annotated[float | None, Field(description="Solo abono_tc a la porción en dólares "
+                                                                    "de la tarjeta.")] = None,
+        nota: Annotated[str | None, Field(description="Descripción, como se verá en el historial.")] = None,
+    ) -> dict:
+        """Registra un movimiento real directo en el bot (afecta saldos) sin agregar nada al calendario.
+        Para algo que ya está planeado en ver_mes usa marcar_hecho, para no registrarlo dos veces. Úsalo solo
+        cuando el usuario confirme que el movimiento ya ocurrió. El usuario recibe un aviso por Telegram."""
+        return tools.registrar_movimiento(tipo, monto, fecha, categoria, cuenta, cuenta_destino, metodo_pago,
+                                          tarjeta, moneda, monto_destino, dolares_abonados, nota)
 
     @server.tool(annotations=_DELETE)
     def quitar_programado(
