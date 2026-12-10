@@ -19,11 +19,15 @@ from sqlalchemy.orm import sessionmaker
 from mcp.server.mcpserver.exceptions import ToolError
 
 from app.config import Settings
-from app.db.models import Account, McpOAuthGrant, Movement, ScheduledItem
+from app.db.models import (
+    Account, CreditCardInstallmentPlan, CreditCardPayment, LoanPerson, McpOAuthGrant, Movement, ScheduledItem,
+)
 from app.limiter import limiter
 from app.mcp.server import attach_mcp
 from app.mcp.tools import CalendarTools
+from app.schemas.transactions import MovementCreateRequest
 from app.services.finance_db_service import today_gt
+from app.services.transaction_service import create_movement
 
 USER_ID = 999_999_999
 REDIRECT = "https://claude.ai/api/mcp/auth_callback"
@@ -210,6 +214,121 @@ def test_saldos_y_catalogos(tools, card):
     assert cat["tarjetas"][0]["nombre"] == "Visa BI"
 
 
+# ── Registrar movimientos sin calendario ──────────────────────────────────────
+
+@pytest.fixture
+def bank(db, test_user):
+    acc = Account(user_id=test_user.id, name="Bi", account_type="bank", currency="GTQ",
+                  is_active=True, is_system=False, sort_order=4)
+    db.add(acc)
+    db.commit()
+    return acc
+
+
+def test_registrar_ingreso_y_gasto_no_toca_el_calendario(tools, factory, sent):
+    tools.registrar_movimiento("ingreso", 1000, categoria="Salario", cuenta="Efectivo", nota="Sueldo")
+    out = tools.registrar_movimiento("gasto", 45, categoria="Alimentación", cuenta="Efectivo", nota="Almuerzo")
+    assert out["ok"] and out["registro"] == "movimiento" and out["id"]
+    assert out["mensaje"].startswith("Gasto: Almuerzo · Q45.00 · Efectivo · ")
+    assert sent[-1][1].startswith("Claude registró un movimiento:\n- Gasto: Almuerzo")
+    assert tools.ver_saldos()["cuentas"]["Efectivo"] == 955
+    with factory() as db:
+        assert db.scalar(select(ScheduledItem)) is None
+        mov = db.get(Movement, out["id"])
+        assert mov.movement_type == "EGR" and mov.movement_date == today_gt()
+    assert [m["nota"] for m in tools.ver_historial()["movimientos"]] == ["Almuerzo", "Sueldo"]
+
+
+def test_registrar_gasto_con_la_unica_tarjeta(tools, card, factory):
+    out = tools.registrar_movimiento("gasto", 200, categoria="Alimentación", metodo_pago="credit_card",
+                                     nota="Super", fecha=_day(-1))
+    assert out["mensaje"].startswith("Gasto: Super · Q200.00 · Visa BI · ")
+    with factory() as db:
+        mov = db.get(Movement, out["id"])
+        assert mov.credit_card_account_id == card.id and mov.movement_date == today_gt() - timedelta(days=1)
+    assert tools.ver_saldos()["tarjetas"][0]["saldo_q"] == 200
+
+
+def test_registrar_transferencia_y_abono_a_tarjeta(tools, card, bank, factory):
+    tools.registrar_movimiento("ingreso", 1000, categoria="Salario", cuenta="Efectivo")
+    tools.registrar_movimiento("transferencia", 300, cuenta="Efectivo", cuenta_destino="Bi")
+    tools.registrar_movimiento("gasto", 200, categoria="Alimentación", tarjeta="Visa")
+    out = tools.registrar_movimiento("abono_tc", 150, cuenta="Bi", nota="Abono parcial")
+    assert out["registro"] == "abono_tc"
+    assert out["mensaje"].startswith("Abono a tarjeta: Visa BI · Q150.00 · desde Bi · ")
+    with factory() as db:
+        assert db.get(CreditCardPayment, out["id"]).credit_card_account_id == card.id
+    saldos = tools.ver_saldos()
+    assert saldos["cuentas"] == {"Efectivo": 700, "Bi": 150}
+    assert saldos["tarjetas"][0]["saldo_q"] == 50
+
+
+@pytest.mark.parametrize("kwargs, error", [
+    ({"tipo": "gasto", "monto": 10, "cuenta": "Efectivo"}, "categoría"),
+    ({"tipo": "gasto", "monto": 10, "categoria": "Alimentación"}, "Indica la cuenta"),
+    ({"tipo": "ingreso", "monto": 10, "categoria": "Salario", "tarjeta": "Visa"}, "no a una tarjeta"),
+    ({"tipo": "ingreso", "monto": 10, "categoria": "Salario", "cuenta": "Efectivo", "moneda": "USD"},
+     "moneda solo aplica"),
+    ({"tipo": "gasto", "monto": 10, "categoria": "Alimentación", "cuenta": "Efectivo"}, "Saldo insuficiente"),
+    ({"tipo": "transferencia", "monto": 10, "cuenta": "Efectivo"}, "cuenta_destino"),
+    ({"tipo": "abono_tc", "monto": 10}, "cuenta de donde sale"),
+    ({"tipo": "ingreso", "monto": 10, "categoria": "Salario", "cuenta": "Efectivo", "fecha": "10/12/2026"},
+     "AAAA-MM-DD"),
+])
+def test_registrar_errores_claros(tools, card, kwargs, error):
+    with pytest.raises(ToolError, match=error):
+        tools.registrar_movimiento(**kwargs)
+
+
+def test_registrar_fecha_muy_adelante_da_error(tools):
+    with pytest.raises(ToolError, match="7 días"):
+        tools.registrar_movimiento("ingreso", 10, categoria="Salario", cuenta="Efectivo", fecha=_day(10))
+
+
+# ── Préstamos dados ───────────────────────────────────────────────────────────
+
+def _mov(db, **kwargs):
+    return create_movement(db, MovementCreateRequest(
+        telegram_user_id=USER_ID, movement_date=today_gt().isoformat(), **kwargs))
+
+
+def test_ver_prestamos_con_contexto_de_tarjeta(tools, db, test_user, card):
+    ana, luis = LoanPerson(user_id=test_user.id, name="Ana"), LoanPerson(user_id=test_user.id, name="Luis")
+    db.add_all([ana, luis])
+    db.commit()
+    _mov(db, movement_type="MOV", mov_subtype="PRESTAMO", mov_direction="DAR", amount=100,
+         loan_person_name="Ana", source_account_name="Efectivo")
+    _mov(db, movement_type="MOV", mov_subtype="PRESTAMO", mov_direction="DAR_TC", amount=500,
+         loan_person_name="Luis", note="Regalo", credit_card_account_id=card.id)
+    _mov(db, movement_type="MOV", mov_subtype="PRESTAMO", mov_direction="COBRAR", amount=200,
+         loan_person_name="Luis", note="Regalo")
+    start = today_gt() + timedelta(days=20)
+    db.add(CreditCardInstallmentPlan(
+        user_id=test_user.id, credit_card_account_id=card.id, name="Cel Luis", total_amount=1200,
+        total_installments=4, monthly_amount=300, purchase_date=today_gt(), first_charge_date=start,
+        status="active", is_active=True, is_loan=True, loan_person_id=luis.id,
+    ))
+    db.commit()
+
+    res = tools.ver_prestamos()
+    assert res["total_por_cobrar_q"] == 400 and res["visacuotas_por_cargar_q"] == 1200
+    rows = {(p["persona"], p["concepto"]): p for p in res["prestamos"]}
+    assert rows[("Ana", "General")] == {"persona": "Ana", "concepto": "General", "saldo_q": 100}
+    assert rows[("Luis", "Regalo")]["tarjeta"] == "Visa BI" and rows[("Luis", "Regalo")]["saldo_q"] == 300
+    cel = rows[("Luis", "Cel Luis")]
+    assert cel["visacuotas_por_cargar_q"] == 1200 and cel["cuota_mensual_q"] == 300
+    assert res["por_tarjeta"] == [{"tarjeta": "Visa BI", "saldo_q": 300, "visacuotas_por_cargar_q": 1200,
+                                   "personas": ["Luis"]}]
+    tarjeta = tools.ver_saldos()["tarjetas"][0]
+    assert tarjeta["saldo_q"] == 300 and tarjeta["de_prestamos_q"] == 300
+
+
+def test_ver_prestamos_sin_prestamos(tools, card):
+    assert tools.ver_prestamos() == {"total_por_cobrar_q": 0, "visacuotas_por_cargar_q": 0,
+                                     "prestamos": [], "por_tarjeta": []}
+    assert "de_prestamos_q" not in tools.ver_saldos()["tarjetas"][0]
+
+
 # ── Conexión de Claude: OAuth completo y llamadas MCP ─────────────────────────
 
 @pytest.fixture
@@ -335,8 +454,9 @@ def test_flujo_completo_y_herramientas(mcp_client, factory, sent):
     listed = _rpc(mcp_client, tokens["access_token"], "tools/list", rid=2)
     assert listed.status_code == 200, listed.text
     names = {t["name"] for t in listed.json()["result"]["tools"]}
-    assert names == {"ver_mes", "ver_saldos", "ver_cuentas_y_categorias", "ver_historial", "agregar_programado",
-                     "editar_programado", "ajustar_fecha", "marcar_hecho", "quitar_programado"}
+    assert names == {"ver_mes", "ver_saldos", "ver_cuentas_y_categorias", "ver_historial", "ver_prestamos",
+                     "agregar_programado", "editar_programado", "ajustar_fecha", "marcar_hecho",
+                     "registrar_movimiento", "quitar_programado"}
 
     call = _rpc(mcp_client, tokens["access_token"], "tools/call", {
         "name": "agregar_programado",
@@ -348,6 +468,24 @@ def test_flujo_completo_y_herramientas(mcp_client, factory, sent):
     with factory() as db:
         assert db.scalar(select(ScheduledItem).where(ScheduledItem.concept == "Flores")) is not None
     assert any("Flores" in text for _, text in sent)
+
+    reg = _rpc(mcp_client, tokens["access_token"], "tools/call", {
+        "name": "registrar_movimiento",
+        "arguments": {"tipo": "ingreso", "monto": 80, "categoria": "Salario", "cuenta": "Efectivo",
+                      "nota": "Venta"},
+    }, rid=5)
+    assert not reg.json()["result"].get("isError"), reg.text
+    with factory() as db:
+        assert db.scalar(select(Movement).where(Movement.note == "Venta")) is not None
+    loans = _rpc(mcp_client, tokens["access_token"], "tools/call", {"name": "ver_prestamos", "arguments": {}},
+                 rid=6)
+    loans_result = loans.json()["result"]
+    assert not loans_result.get("isError")
+    assert json.loads(loans_result["content"][0]["text"])["total_por_cobrar_q"] == 0
+    zero = _rpc(mcp_client, tokens["access_token"], "tools/call", {
+        "name": "registrar_movimiento", "arguments": {"tipo": "gasto", "monto": 0, "categoria": "X"},
+    }, rid=7)
+    assert zero.json()["result"]["isError"] is True
 
     # Los errores del bot llegan como resultado con isError, con el mensaje en español
     bad = _rpc(mcp_client, tokens["access_token"], "tools/call", {

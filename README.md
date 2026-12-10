@@ -44,7 +44,7 @@ El proyecto sigue una estructura limpia y modular para facilitar su mantenimient
 
 ## Conector de Claude (MCP)
 
-La API incluye un servidor MCP para conectar Claude como conector personalizado. Con él, Claude lee el historial y edita el calendario del bot: ver el mes, agregar, editar o quitar movimientos planeados, anotar el monto de una fecha y marcarlos como hechos. Cada cambio llega como mensaje de Telegram y la Mini App se actualiza sola.
+La API incluye un servidor MCP para conectar Claude como conector personalizado. Con él, Claude lee el historial y los préstamos dados (con su tarjeta y visacuotas por cargar), edita el calendario del bot (ver el mes, agregar, editar o quitar movimientos planeados, anotar el monto de una fecha y marcarlos como hechos) y registra movimientos sueltos directo en el bot, sin pasar por el calendario. Cada cambio llega como mensaje de Telegram y la Mini App se actualiza sola.
 
 Se enciende con tres variables de entorno (si falta una, el servidor MCP queda apagado):
 
@@ -56,7 +56,7 @@ Se enciende con tres variables de entorno (si falta una, el servidor MCP queda a
 
 En Claude: **Customize > Connectors > Add custom connector**, con la URL `MCP_PUBLIC_URL/mcp`. Claude abre una página donde se escribe `MCP_PASSWORD` y queda conectado; los tokens se renuevan solos y sobreviven a los deploys.
 
-Herramientas: `ver_mes`, `ver_saldos`, `ver_cuentas_y_categorias`, `ver_historial`, `agregar_programado`, `editar_programado`, `ajustar_fecha`, `marcar_hecho` y `quitar_programado`. El código está en `app/mcp/`.
+Herramientas: `ver_mes`, `ver_saldos`, `ver_cuentas_y_categorias`, `ver_historial`, `ver_prestamos`, `agregar_programado`, `editar_programado`, `ajustar_fecha`, `marcar_hecho`, `registrar_movimiento` y `quitar_programado`. El código está en `app/mcp/`.
 
 ## Próximos Objetivos Técnicos
 
