@@ -475,3 +475,33 @@ class CardStatementOverride(Base):
     amount_q: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
     amount_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
     created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class McpOAuthClient(Base):
+    """Cliente OAuth que Claude registra solo al conectarse al servidor MCP."""
+    __tablename__ = "mcp_oauth_clients"
+
+    client_id: Mapped[str] = mapped_column(String, primary_key=True)
+    # OAuthClientInformationFull en JSON, tal como lo registró el cliente
+    info: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class McpOAuthGrant(Base):
+    """Código de autorización o token emitido al conector de Claude.
+
+    Solo se guarda el hash SHA-256 del valor: con la base no se puede usar ningún token.
+    """
+    __tablename__ = "mcp_oauth_grants"
+    __table_args__ = (Index("idx_mcp_oauth_grants_client", "client_id"),)
+
+    token_hash: Mapped[str] = mapped_column(String, primary_key=True)
+    # code | access | refresh
+    kind: Mapped[str] = mapped_column(String, nullable=False)
+    client_id: Mapped[str] = mapped_column(String, nullable=False)
+    scopes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # Segundos desde 1970 (UTC)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # Solo códigos: redirect_uri, code_challenge, etc. en JSON
+    data: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
