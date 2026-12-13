@@ -739,7 +739,14 @@ def update_movement(
                 linked_loan.loan_date = movement.movement_date
 
     if amount is not None:
-        movement.amount = amount
+        if movement.amount_foreign is not None and float(movement.amount_foreign) > 0:
+            # Cargo en dólares en TC mixta: el monto editado son dólares;
+            # la referencia en quetzales se recalcula con el mismo tipo de cambio.
+            rate = float(movement.amount) / float(movement.amount_foreign)
+            movement.amount_foreign = round(float(amount), 2)
+            movement.amount = round(float(amount) * rate, 2)
+        else:
+            movement.amount = amount
         # Si es un cargo TC de préstamo (is_third_party), sincronizar principal_amount del Loan vinculado.
         if movement.is_third_party and movement.credit_card_account_id:
             linked_loan = db.scalar(

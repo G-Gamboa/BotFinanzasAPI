@@ -143,3 +143,72 @@ class TestBuildHistory:
         item = result["items"][0]
         for field in ("id", "movement_type", "movement_date", "amount", "subtype"):
             assert field in item, f"Campo faltante: {field}"
+
+
+# ── Cargos en dólares ─────────────────────────────────────────────────────────
+
+class TestUsdCharges:
+    def _card(self, db, test_user, name, tc_type):
+        from app.db.models import Account
+        card = Account(user_id=test_user.id, name=name, account_type="credit_card", currency="GTQ",
+                       is_active=True, is_system=False, sort_order=9, credit_limit=10000,
+                       billing_close_day=15, payment_due_day=5, tc_type=tc_type, tc_exchange_rate=7.8)
+        db.add(card)
+        db.commit()
+        return card
+
+    def _charge(self, db, test_user, card, amount, amount_foreign=None):
+        m = Movement(user_id=test_user.id, movement_type="EGR", movement_date=date(2026, 6, 10),
+                     amount=amount, amount_foreign=amount_foreign, payment_method="credit_card",
+                     credit_card_account_id=card.id, is_void=False)
+        db.add(m)
+        db.commit()
+        return m
+
+    def test_history_shows_dollars(self, db, test_user):
+        mixta = self._card(db, test_user, "TC Mixta", "MIXTO")
+        dolares = self._card(db, test_user, "TC Dolares", "USD")
+        quetzales = self._card(db, test_user, "TC Q", "GTQ")
+        m_usd_mixta = self._charge(db, test_user, mixta, 78.0, amount_foreign=10.0)
+        m_q_mixta = self._charge(db, test_user, mixta, 50.0)
+        m_usd = self._charge(db, test_user, dolares, 25.0)
+        m_q = self._charge(db, test_user, quetzales, 40.0)
+
+        items = {i["id"]: i for i in build_history(db, USER_TID)["items"]}
+        assert (items[m_usd_mixta.id]["currency"], items[m_usd_mixta.id]["amount_usd"]) == ("USD", 10.0)
+        assert items[m_usd_mixta.id]["amount"] == 78.0
+        assert (items[m_q_mixta.id]["currency"], items[m_q_mixta.id]["amount_usd"]) == ("GTQ", None)
+        assert (items[m_usd.id]["currency"], items[m_usd.id]["amount_usd"]) == ("USD", 25.0)
+        assert (items[m_q.id]["currency"], items[m_q.id]["amount_usd"]) == ("GTQ", None)
+
+    def test_edit_dollar_charge_keeps_rate(self, db, test_user):
+        from app.services.transaction_service import update_movement
+        mixta = self._card(db, test_user, "TC Mixta", "MIXTO")
+        m = self._charge(db, test_user, mixta, 78.0, amount_foreign=10.0)
+        update_movement(db, USER_TID, m.id, amount=12.5)
+        db.refresh(m)
+        assert float(m.amount_foreign) == 12.5
+        assert float(m.amount) == 97.5
+
+    def test_dollar_account_movements(self, db, test_user):
+        from app.db.models import Account
+        banco = Account(user_id=test_user.id, name="Banco", account_type="bank", currency="GTQ",
+                        is_active=True, is_system=False, sort_order=1)
+        binance = Account(user_id=test_user.id, name="Binance", account_type="investment", currency="USD",
+                          is_active=True, is_system=False, sort_order=2)
+        db.add_all([banco, binance])
+        db.commit()
+        compra = Movement(user_id=test_user.id, movement_type="MOV", movement_date=date(2026, 6, 10),
+                          amount=780, destination_amount=100, source_account_id=banco.id,
+                          target_account_id=binance.id, is_void=False)
+        retiro = Movement(user_id=test_user.id, movement_type="MOV", movement_date=date(2026, 6, 11),
+                          amount=20, destination_amount=154, source_account_id=binance.id,
+                          target_account_id=banco.id, is_void=False)
+        db.add_all([compra, retiro])
+        db.commit()
+
+        items = {i["id"]: i for i in build_history(db, USER_TID)["items"]}
+        c, r = items[compra.id], items[retiro.id]
+        assert (c["currency"], c["amount_usd"], c["destination_currency"]) == ("GTQ", None, "USD")
+        assert c["destination_amount"] == 100
+        assert (r["currency"], r["amount_usd"], r["destination_currency"]) == ("USD", 20.0, "GTQ")

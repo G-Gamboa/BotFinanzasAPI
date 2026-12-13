@@ -55,6 +55,40 @@ def detect_subtype(
     return "NORMAL"
 
 
+def movement_currency(m: Movement, account_by_obj: dict) -> tuple[str, float | None, str | None]:
+    """Moneda del movimiento, su monto en dólares (si fue en dólares) y la moneda de destino.
+
+    - Tarjeta en dólares: `amount` ya está en dólares.
+    - Tarjeta mixta con cargo en dólares: los dólares están en `amount_foreign`
+      y `amount` es solo la referencia en quetzales.
+    - Cuenta en dólares (p. ej. Binance): `amount` está en la moneda de la cuenta de origen;
+      en un movimiento entre monedas, `destination_amount` está en la moneda de destino.
+    """
+    def cur(account_id):
+        acc = account_by_obj.get(account_id)
+        return (acc.currency or "GTQ").upper() if acc else "GTQ"
+
+    if m.payment_method == "credit_card" and m.credit_card_account_id:
+        card = account_by_obj.get(m.credit_card_account_id)
+        if card is not None and (card.tc_type or "GTQ") == "USD":
+            return "USD", round(float(m.amount), 2), None
+        if m.amount_foreign is not None:
+            return "USD", round(float(m.amount_foreign), 2), None
+        return "GTQ", None, None
+
+    if m.movement_type == "MOV":
+        currency = cur(m.source_account_id)
+        dest = cur(m.target_account_id)
+        dest_currency = dest if dest != currency and m.destination_amount is not None else None
+    elif m.movement_type == "ING":
+        currency, dest_currency = cur(m.transfer_account_id or m.target_account_id), None
+    else:
+        currency, dest_currency = cur(m.transfer_account_id or m.source_account_id), None
+
+    amount_usd = round(float(m.amount), 2) if currency == "USD" else None
+    return currency, amount_usd, dest_currency
+
+
 def build_history(
     db: Session,
     telegram_user_id: int,
@@ -89,6 +123,7 @@ def build_history(
     debts_all = db.scalars(select(Debt).where(Debt.user_id == user.id)).all()
 
     account_by_id = {a.id: a.name for a in accounts}
+    account_obj_by_id = {a.id: a for a in accounts}
     category_by_id = {c.id: c.name for c in categories}
     loan_person_by_id = {p.id: p.name for p in loan_people}
     loan_by_id = {l.id: l for l in loans_all}
@@ -144,6 +179,7 @@ def build_history(
             )
 
             cc_account_name = account_by_id.get(m.credit_card_account_id) if m.credit_card_account_id else None
+            currency, amount_usd, destination_currency = movement_currency(m, account_obj_by_id)
 
             all_items.append({
                 "id": int(m.id),
@@ -162,6 +198,9 @@ def build_history(
                 "payment_method": m.payment_method,
                 "credit_card_account_id": m.credit_card_account_id,
                 "credit_card_account_name": cc_account_name,
+                "currency": currency,
+                "amount_usd": amount_usd,
+                "destination_currency": destination_currency,
                 "note": m.note,
                 "is_void": bool(m.is_void),
                 "record_type": "movement",

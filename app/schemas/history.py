@@ -19,6 +19,11 @@ class HistoryItem(ResponseModel):
     payment_method: str | None = None
     credit_card_account_id: int | None = None
     credit_card_account_name: str | None = None
+    # 'USD' cuando el cargo se hizo en dólares; amount_usd trae esos dólares
+    currency: str = "GTQ"
+    amount_usd: float | None = None
+    # Movimiento entre monedas: moneda en que llega destination_amount
+    destination_currency: str | None = None
     note: str | None = None
 
     is_void: bool
